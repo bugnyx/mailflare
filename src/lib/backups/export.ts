@@ -4,6 +4,10 @@ import type { BackupTableGroupId, DatabaseBackupDocument, DatabaseBackupTable, D
 import { mergeLegacyMessageBodies } from "./utils";
 import { BACKUP_TABLE_GROUPS, getSelectedBackupTables } from "./table-groups";
 
+// Optional pre-Mailflare D1 receiver table. It belongs to the mail group only
+// when present and is not part of the portable core migration list.
+const LEGACY_INBOX = "inbox_messages";
+const legacyColumns = ["id", "sender", "recipient", "subject", "body", "received_at"];
 export const BACKUP_TABLES: DatabaseBackupTable[] = ["users", "user_compose_preferences", "domains", "domain_tracking_hosts", "mailboxes", "mailbox_access", "contacts", "folders", "api_keys", "messages", "message_attachments", "shared_attachment_links", "outbound_jobs", "message_tracking", "message_opens", "follow_ups", "conversation_notes", "routing_rules", "webhooks", "webhook_deliveries", "sessions", "audit_logs", "backup_settings", "backups", "app_settings", "license_settings", "email_templates", "calendar_events", "booking_events", "booking_confirmation_templates", "auto_reply_deliveries", "spam_token_stats", "spam_reputation", "spam_feedback", "mailbox_aliases", "password_reset_tokens", "mfa_recovery_codes", "login_challenges", "passkey_credentials", "mailbox_agent_settings", "agent_conversations", "agent_chat_messages", "agent_jobs", "agent_draft_metadata", "agent_send_approvals", "mcp_key_mailboxes", "ai_usage", "drive_items", "drive_upload_parts", "drive_shares"];
 /**
  * Tables every backup document must contain. Tables added to BACKUP_TABLES
@@ -73,6 +77,7 @@ function groupsForDocumentVersion(version: DatabaseBackupDocument["version"]): t
 export async function assertBackupTablesCoverDatabase(db: D1Database): Promise<Set<string>> {
 	const names = [...(await listTableNames(db))].filter((name) => !INTERNAL_TABLE_PATTERNS.some((pattern) => matchesPattern(name, pattern)) && !INTERNAL_TABLES.includes(name));
 	const covered = new Set<string>(BACKUP_TABLES);
+	if (dialectOf(db) === "sqlite") covered.add(LEGACY_INBOX);
 	const unlisted = names.filter((name) => !covered.has(name));
 	if (unlisted.length) throw new Error(`Backup aborted: ${unlisted.join(", ")} not listed in BACKUP_TABLES. Add new tables to src/lib/backups/export.ts and assign each to a group in table-groups.ts.`);
 	const assigned = BACKUP_TABLE_GROUPS.flatMap((group) => group.tables);
@@ -87,15 +92,25 @@ export async function exportDatabaseRecords(db: D1Database, excludedGroups: Back
 	const databaseTables = await assertBackupTablesCoverDatabase(db);
 	const selected = getSelectedBackupTables(excludedGroups);
 	const includedTables = BACKUP_TABLES.filter((table) => selected.has(table));
+	if (selected.has("messages") && databaseTables.has(LEGACY_INBOX)) includedTables.push(LEGACY_INBOX);
 	if (!includedTables.length) throw new Error("Select at least one backup table group");
 	const tables: DatabaseBackupDocument["tables"] = {};
+	const readable: DatabaseBackupTable[] = [];
 	for (const table of includedTables) {
 		if ((table === "shared_attachment_links" || table === "booking_events" || table === "passkey_credentials" || table.startsWith("drive_") || LATER_MIGRATION_TABLES.includes(table)) && !databaseTables.has(table)) {
 			tables[table] = [];
 			continue;
 		}
-		const result = await db.prepare(`SELECT * FROM ${table}`).all<DatabaseRecord>();
-		// Backups hold SQLite-style values whichever database wrote them, so they restore anywhere.
+		readable.push(table);
+	}
+	// D1 counts separate calls against the Worker subrequest budget. A
+	// single batch reads a consistent snapshot even with >50 tables.
+	const batch = dialect === "sqlite" && typeof db.withSession === "function"
+		? await db.batch<DatabaseRecord>(readable.map((table) => db.prepare(`SELECT * FROM ${table}`)))
+		: null;
+	for (const [index, table] of readable.entries()) {
+		const result = batch ? batch[index] : await db.prepare(`SELECT * FROM ${table}`).all<DatabaseRecord>();
+		if (!result || !result.success || !Array.isArray(result.results)) throw new Error(`Could not export ${table}`);
 		tables[table] = dialect === "sqlite" ? result.results : result.results.map(toPortableRecord);
 	}
 	const document: DatabaseBackupDocument = { format: "mailflare-database-backup", version: 2, createdAt: new Date().toISOString(), includedTables, tables };
@@ -125,6 +140,24 @@ export async function restoreDatabaseRecords(db: D1Database, content: ArrayBuffe
 	const unmigrated = LATER_MIGRATION_TABLES.filter((table) => document.tables[table]?.length && !laterTableNames.includes(table));
 	if (unmigrated.length) throw new Error(`Apply pending database migrations before restoring ${unmigrated.join(", ")}.`);
 	const restoreTables = BACKUP_TABLES.filter((table) => (table !== "shared_attachment_links" || sharedLinksTable) && (table !== "booking_events" || bookingTable) && (table !== "passkey_credentials" || passkeyTable) && (!table.startsWith("drive_") || driveTableNames.includes(table)) && (!LATER_MIGRATION_TABLES.includes(table) || laterTableNames.includes(table)));
+	// Never erase legacy rows when restoring an older document without them.
+	if (document.includedTables?.includes(LEGACY_INBOX)) {
+		if (dialect !== "sqlite") throw new Error("Restore the legacy inbox on SQLite/D1.");
+		const rows = document.tables[LEGACY_INBOX] ?? [];
+		const ids = new Set<number>();
+		for (const row of rows) {
+			if (!row || typeof row.id !== "number" || !Number.isSafeInteger(row.id) || ids.has(row.id)
+				|| Object.keys(row).length !== legacyColumns.length
+				|| legacyColumns.slice(1).some((key) => row[key] !== null && typeof row[key] !== "string")) {
+				throw new Error("Invalid legacy inbox record");
+			}
+			ids.add(row.id);
+		}
+		if (!existing.has(LEGACY_INBOX)) {
+			await db.prepare("CREATE TABLE inbox_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT, recipient TEXT, subject TEXT, body TEXT, received_at DATETIME DEFAULT CURRENT_TIMESTAMP)").run();
+		}
+		restoreTables.push(LEGACY_INBOX);
+	}
 	const userColumns = await listColumnNames(db, "users");
 	const bookingColumns = bookingTable ? await listColumnNames(db, "booking_events") : null;
 	// The passkey table can predate later credential columns (aaguid); filter
@@ -170,7 +203,7 @@ function isDatabaseBackupDocument(value: unknown): value is DatabaseBackupDocume
 	if (document.format !== "mailflare-database-backup" || typeof document.version !== "number" || ![1, 2].includes(document.version) || !document.tables) return false;
 	if (document.includedTables) {
 		if (!Array.isArray(document.includedTables) || !document.includedTables.length || new Set(document.includedTables).size !== document.includedTables.length) return false;
-		if (!document.includedTables.every((table) => BACKUP_TABLES.includes(table) && Array.isArray(document.tables?.[table]))) return false;
+		if (!document.includedTables.every((table) => (table === LEGACY_INBOX || BACKUP_TABLES.includes(table)) && Array.isArray(document.tables?.[table]))) return false;
 	} else if (!REQUIRED_BACKUP_TABLES.every((table) => Array.isArray(document.tables?.[table]))) return false;
 	return BACKUP_TABLES.every((table) => {
 		const rows = document.tables?.[table];

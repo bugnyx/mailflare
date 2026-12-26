@@ -105,3 +105,22 @@ test("a newer backup restores into a database that has the passkey table but not
 	assert.equal(target.prepare("SELECT COUNT(*) AS count FROM passkey_credentials").get().count, 1);
 	assert.equal(target.prepare("PRAGMA table_info(passkey_credentials)").all().some((column) => column.name === "aaguid"), false);
 });
+
+test("legacy D1 inbox survives backup, fresh restore and older core-only restores", async () => {
+	const source = database();
+	const target = database();
+	const handle = d1(source);
+	const older = await exportDatabaseRecords(handle);
+	source.exec("CREATE TABLE inbox_messages (id INTEGER PRIMARY KEY, sender TEXT, recipient TEXT, subject TEXT, body TEXT, received_at DATETIME)");
+	source.exec("INSERT INTO inbox_messages VALUES(1, 'sender', 'recipient', null, 'test body', '2026-11-19')");
+	const batched = { ...handle, withSession() {}, batch: (statements) => Promise.all(statements.map((s) => s.all())) };
+	const excluded = JSON.parse(new TextDecoder().decode(await exportDatabaseRecords(batched, ["mail"])));
+	assert.ok(!excluded.includedTables.includes("inbox_messages"));
+	const backup = await exportDatabaseRecords(batched);
+	await restoreDatabaseRecords(d1(target), backup.buffer);
+	assert.deepEqual(target.prepare("SELECT * FROM inbox_messages").all(), source.prepare("SELECT * FROM inbox_messages").all());
+	await restoreDatabaseRecords(d1(target), older.buffer);
+	assert.equal(target.prepare("SELECT body FROM inbox_messages").get().body, "test body");
+	source.close();
+	target.close();
+});
