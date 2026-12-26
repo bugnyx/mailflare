@@ -16,7 +16,7 @@ import { deleteUnreferencedObjects } from "@/lib/drive/shared-objects";
 export const MAX_ATTACHMENT_SIZE = 25_000_000;
 export const MAX_TOTAL_ATTACHMENT_SIZE = 25_000_000;
 export const MAX_ATTACHMENT_COUNT = 10;
-const MAX_INLINE_DB_ATTACHMENT_BYTES = 2_000_000;
+const MAX_INLINE_DB_ATTACHMENT_BYTES = 1_400_000;
 const INLINE_B64_PREFIX = "b64:";
 
 export function decodeBase64Content(content: string): ArrayBuffer {
@@ -201,7 +201,8 @@ export async function loadMessageAttachmentContents(
 		if (env.BUCKET) {
 			const object = await env.BUCKET.get(row.r2Key);
 			if (object) content = await object.arrayBuffer();
-		} else if (row.contentId?.startsWith(INLINE_B64_PREFIX)) {
+		}
+		if (!content && row.contentId?.startsWith(INLINE_B64_PREFIX)) {
 			content = decodeBase64Content(row.contentId.slice(INLINE_B64_PREFIX.length));
 		}
 		if (!content) continue;
@@ -301,7 +302,15 @@ export async function getAttachmentForUser(
 		.limit(1);
 	if (!attachment) return null;
 
-	const object = await env.BUCKET.get(attachment.r2Key);
+	let object = await env.BUCKET.get(attachment.r2Key);
+	// Legacy outgoing files may predate bucket activation. Restore only an
+	// authenticated user's own intact file, never an inbound Content-ID.
+	if (!object && message.direction === "outbound" && attachment.contentId?.startsWith(INLINE_B64_PREFIX)) {
+		const bytes = decodeBase64Content(attachment.contentId.slice(INLINE_B64_PREFIX.length));
+		if (bytes.byteLength !== attachment.size) return null;
+		await env.BUCKET.put(attachment.r2Key, bytes, { httpMetadata: { contentType: attachment.contentType } });
+		object = await env.BUCKET.get(attachment.r2Key);
+	}
 	if (!object) return null;
 	return { attachment, object };
 }

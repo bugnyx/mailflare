@@ -91,26 +91,15 @@ export async function processInboundMessage(
 
 	const raw = await env.BUCKET.get(payload.rawR2Key);
 	if (!raw) {
-		console.error(`Missing R2 object: ${payload.rawR2Key}`);
-		return;
+		throw new Error(`Missing inbound object: ${payload.rawR2Key}`);
 	}
 
 	const buffer = await raw.arrayBuffer();
-	let parsed: Awaited<ReturnType<typeof parseRawMime>>;
-	try {
-		parsed = boundParsedEmail(await parseRawMime(buffer));
-	} catch (error) {
-		// Deterministic: a retry would repeat the same expensive parse, so drop the message.
-		console.warn(`Inbound MIME rejected for ${payload.to}`, error);
-		await env.BUCKET.delete(payload.rawR2Key);
-		return;
-	}
+	// This message was already accepted. Retain its source for the retry and
+	// recovery path even if a later parser or policy change prevents delivery.
+	const parsed = boundParsedEmail(await parseRawMime(buffer));
 	const attachmentLimitReason = inboundAttachmentLimitReason(parsed.attachments);
-	if (attachmentLimitReason) {
-		console.warn(`Inbound attachment limit reached for ${payload.to}: ${attachmentLimitReason}`);
-		await env.BUCKET.delete(payload.rawR2Key);
-		return;
-	}
+	if (attachmentLimitReason) throw new Error(attachmentLimitReason);
 	const messageId = await inboundMessageId(payload.rawR2Key);
 	const snippet = buildSnippet(parsed.text, parsed.html);
 	const deliveredAddress = getEmailAddress(payload.to) || `${decision.mailbox.localPart}@${decision.mailbox.hostname}`;

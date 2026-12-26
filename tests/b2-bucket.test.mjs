@@ -90,6 +90,8 @@ test("B2Bucket speaks S3: put, get, range, head, delete, multipart", async () =>
 		assert.match(requests[0].auth, /^AWS4-HMAC-SHA256 Credential=k\/\d{8}\/us-west-004\/s3\/aws4_request/);
 		assert.equal(requests[0].host, "mail.s3.us-west-004.backblazeb2.com");
 
+		await bucket.put("attachments/test", "ok", { customMetadata: { note: "নিয়োগ.pdf" } });
+		assert.equal((await bucket.head("attachments/test")).customMetadata.note, encodeURIComponent("নিয়োগ.pdf"));
 		const ranged = await bucket.get("raw/a b.eml", { range: { offset: 6, length: 5 } });
 		assert.equal(await ranged.text(), "world");
 		assert.equal(ranged.size, 11);

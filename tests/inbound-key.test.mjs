@@ -13,7 +13,7 @@ after(() => rmSync(outDir, { recursive: true, force: true }));
 
 await build({
 	stdin: {
-		contents: `export { inboundMessageId, inboundStorageKey } from "./src/lib/email/inbound-id.ts";`,
+		contents: `export { queueHeaders } from "./src/lib/email/queue-headers.ts"; export { inboundMessageId, inboundStorageKey } from "./src/lib/email/inbound-id.ts";`,
 		resolveDir: root,
 		sourcefile: "inbound-key-test-entry.js",
 	},
@@ -26,7 +26,7 @@ await build({
 	logLevel: "silent",
 });
 
-const { inboundMessageId, inboundStorageKey } = await import(pathToFileURL(join(outDir, "inbound-key.mjs")).href);
+const { queueHeaders, inboundMessageId, inboundStorageKey } = await import(pathToFileURL(join(outDir, "inbound-key.mjs")).href);
 
 function raw(headers, body = "Body.") {
 	return new TextEncoder().encode(`${headers}\r\n\r\n${body}\r\n`).buffer;
@@ -54,4 +54,16 @@ test("a forged message reusing a Message-ID cannot land on the original's key", 
 test("inboundMessageId derives a stable id from the key", async () => {
 	const key = await inboundStorageKey(raw("Message-ID: <x@y>"), "mb1");
 	assert.equal(await inboundMessageId(key), await inboundMessageId(key));
+});
+
+test("large batch headers fit the queue while preserving authentication and automation signals", () => {
+	const small = new Headers({ subject: "Interview", "x-job": "123" });
+	assert.deepEqual(queueHeaders(small), Object.fromEntries(small));
+	const bulk = new Headers({ "authentication-results": "dkim=pass", "auto-submitted": "auto-generated", "list-id": "jobs" });
+	for (let i = 0; i < 90; i++) bulk.set("x-tracker-" + i, '"'.repeat(2400));
+	const result = queueHeaders(bulk);
+	assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 96 * 1024);
+	assert.equal(result["authentication-results"], "dkim=pass");
+	assert.equal(result["auto-submitted"], "auto-generated");
+	assert.equal(result["list-id"], "jobs");
 });

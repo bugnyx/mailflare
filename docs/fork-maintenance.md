@@ -1,0 +1,7 @@
+# Maintaining this B2 installation
+
+Use a full checkout and run `bash scripts/review-upstream.sh` to prepare a separate local branch for the newest stable version tag. Pass a tag such as `v0.6.5` to review one release. The script fetches code only. Resolve any merge conflicts in the new worktree. The dashboard updater replaces the tracked tree and can erase these customizations.
+
+Before deployment, check that the R2 binding remains disabled and that the release includes the B2 provider. Verify secret names, limits on mail headers, retry timing, recovery, and access to old attachments. Keep secrets in Cloudflare. Review release notes and migrations, back up D1 and confirm recovery before a database upgrade. Run the release's dependency installation, migration bundling, tests, type check, and production build. Review the diff before merging. A push to main triggers production deployment.
+
+For this version, a failed inbound job is retried with backoff. Starting on attempt eight the consumer tries to retain the original under `dead/inbound/` and acknowledges only after a successful copy. If storage is unavailable even then, check the queue logs and original `inbound/` objects immediately. The orphan sweeper can remove unreferenced originals after 24 hours. Review recovered mail privately before importing, and check for an existing delivered copy first. SMTP rejections before storage are not covered.

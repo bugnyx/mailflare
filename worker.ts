@@ -1,3 +1,4 @@
+import { queueHeaders } from "./src/lib/email/queue-headers";
 import { withDatabase } from "./src/db/with-database";
 import { withStorage } from "./src/lib/storage";
 import vinextHandler from "vinext/server/fetch-handler";
@@ -113,7 +114,7 @@ export default {
 				from: message.from,
 				to: message.to,
 				rawR2Key,
-				headers: Object.fromEntries(message.headers),
+				headers: queueHeaders(message.headers),
 			};
 			await env.INBOUND_QUEUE.send(payload);
 		} catch (err) {
@@ -148,7 +149,25 @@ export default {
 					attempts: msg.attempts,
 					error: err,
 				});
-				msg.retry({ delaySeconds: 10 });
+				if (isInboundQueueMessage(msg.body)) {
+					// Keep a recoverable copy outside the orphan sweeper after the last attempt.
+					if (msg.attempts >= 8) {
+						const key = msg.body.rawR2Key;
+						const raw = await env.BUCKET.get(key);
+						if (raw) {
+							await env.BUCKET.put(`dead/${key}`, raw.body, {
+								httpMetadata: { contentType: "message/rfc822" },
+								customMetadata: { from: msg.body.from, to: msg.body.to },
+							});
+							console.error("Inbound mail retained for recovery", { key });
+							msg.ack();
+							continue;
+						}
+					}
+					msg.retry({ delaySeconds: Math.min(900, 15 * 2 ** (msg.attempts - 1)) });
+				} else {
+					msg.retry({ delaySeconds: 10 });
+				}
 			}
 		}
 	},

@@ -97,7 +97,11 @@ export class B2Bucket {
 		if (http.contentType) headers["Content-Type"] = http.contentType;
 		if (http.contentDisposition) headers["Content-Disposition"] = http.contentDisposition;
 		if (http.cacheControl) headers["Cache-Control"] = http.cacheControl;
-		for (const [name, value] of Object.entries(options?.customMetadata ?? {})) headers[`${META_PREFIX}${name.toLowerCase()}`] = value;
+		for (const [name, value] of Object.entries(options?.customMetadata ?? {})) {
+			// S3 user metadata is sent as HTTP headers. Keep international filenames
+			// in the database and use a safe representation in optional metadata.
+			headers[`${META_PREFIX}${name.toLowerCase()}`] = /^[ -~]*$/.test(value) ? value : encodeURIComponent(value);
+		}
 		return headers;
 	}
 
