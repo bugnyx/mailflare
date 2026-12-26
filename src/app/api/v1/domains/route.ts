@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { unknownProviderMessage } from "@/lib/mail-connectors/providers";
 import { getEnv } from "@/lib/cloudflare";
 import { authenticateAdminApiKey } from "@/lib/api/admin-auth";
 import { addDomainSchema } from "@/lib/validators";
@@ -6,6 +7,7 @@ import { addDomainForUser, listUserDomains } from "@/lib/domains/service";
 import { domainListOwnerIds } from "@/lib/domains/utils";
 import { getDomainDnsView, summariseDomainDns } from "@/lib/domains/dns-view";
 import { getDomainProvisioningError } from "@/lib/domains/errors";
+import { mtaStsBlockedResponse } from "@/lib/deliverability/mta-sts-block-response";
 import type { DnsStatusSummary } from "@/lib/dns-status";
 
 export async function GET(request: Request) {
@@ -43,6 +45,9 @@ export async function POST(request: Request) {
 		return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
 	}
 
+	const unknown = unknownProviderMessage(parsed.data);
+	if (unknown) return NextResponse.json({ error: unknown }, { status: 400 });
+
 	try {
 		const result = await addDomainForUser(env, auth.userId, parsed.data.hostname, {
 			enableRouting: parsed.data.enableRouting,
@@ -59,6 +64,8 @@ export async function POST(request: Request) {
 		}
 		return NextResponse.json({ ...result, dns });
 	} catch (err) {
+		const blocked = await mtaStsBlockedResponse(err);
+		if (blocked) return blocked;
 		const failure = getDomainProvisioningError(err, "Failed to add domain");
 		return NextResponse.json(
 			{ error: failure.message, code: failure.code },

@@ -1,7 +1,7 @@
 // The original MIME stays in object storage. Large mailing-list and tracking
 // headers must not push the queue's JSON payload past its 128 KiB ceiling.
-export function queueHeaders(headers: Headers): Record<string, string> {
-	const entries = Array.from(headers.entries());
+export function queueHeaders(headers: Headers | Record<string, string>): Record<string, string> {
+	const entries = headers instanceof Headers ? Array.from(headers.entries()) : Object.entries(headers);
 	const encoder = new TextEncoder();
 	const budget = 96 * 1024;
 	const all = Object.fromEntries(entries);
