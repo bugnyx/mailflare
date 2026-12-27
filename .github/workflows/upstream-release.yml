@@ -40,6 +40,7 @@ jobs:
           TREE: ${{ steps.prepare.outputs.tree }}
         run: |
           git restore --staged -- .
+          git update-index --refresh
           git read-tree -m -u HEAD "$TREE"
           test "$(git write-tree)" = "$TREE"
           npm ci
